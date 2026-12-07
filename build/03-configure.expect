@@ -1,0 +1,145 @@
+#!/usr/bin/expect -f
+#
+# Boot the installed raw image and run build/remote/configure.sh as root over
+# the serial console.  The guest fetches the script from the host's slirp
+# gateway (10.0.2.2), which keeps typing over the console to two short lines.
+#
+# The image locks the root account as the last configuration step, so this stage
+# has to work both on a fresh image (root login with the installer password) and
+# on an image where an earlier run stopped partway (build account + doas). A
+# fully configured image has neither, and is not meant to be re-run.
+#
+# Required environment:
+#   DISK        raw disk image (written by build/02-install.sh)
+#   ROOTPW      root password set during installation
+#   BUILDPW     password of the build account
+#   CONFIG_LOG  log file for the serial session
+#   HTTP_PORT   port of the host HTTP server serving build/remote/
+#
+# Optional environment:
+#   BUILD_USER  build account name, default azurebuild
+#   MIRROR      package mirror, default https://cdn.openbsd.org/pub/OpenBSD
+#   WAAGENT_TAG WALinuxAgent git tag, default v2.16.0.2
+#   SMP         vCPUs, default 4
+#   MEM         RAM in MB, default 2048
+#
+set timeout 1800
+set disk   $env(DISK)
+set rootpw $env(ROOTPW)
+set userpw $env(BUILDPW)
+set port   $env(HTTP_PORT)
+set user   [expr {[info exists env(BUILD_USER)] ? $env(BUILD_USER) : "azurebuild"}]
+set mirror [expr {[info exists env(MIRROR)] ? $env(MIRROR) : "https://cdn.openbsd.org/pub/OpenBSD"}]
+set tag    [expr {[info exists env(WAAGENT_TAG)] ? $env(WAAGENT_TAG) : "v2.16.0.2"}]
+set smp    [expr {[info exists env(SMP)] ? $env(SMP) : "4"}]
+set mem    [expr {[info exists env(MEM)] ? $env(MEM) : "2048"}]
+
+log_user 1
+log_file -a $env(CONFIG_LOG)
+
+spawn qemu-system-x86_64 \
+    -name openbsd-imgconfig \
+    -machine q35 \
+    -accel tcg,thread=multi \
+    -cpu max \
+    -smp $smp \
+    -m $mem \
+    -display none \
+    -monitor none \
+    -serial stdio \
+    -drive file=$disk,if=virtio,format=raw,cache=writeback \
+    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 \
+    -device virtio-net-pci,netdev=n0 \
+    -rtc base=utc \
+    -boot order=c \
+    -no-reboot
+
+expect {
+    -ex "login:" { send "root\r" }
+    timeout { exit 1 }
+}
+
+expect {
+    -ex "Password:" { send "$rootpw\r" }
+    timeout { exit 1 }
+}
+
+# Either we get root's prompt (fresh image) or the login is refused because the
+# previous run already locked root.
+set as_root 0
+set have_shell 0
+expect {
+    -ex "# " { set as_root 1; set have_shell 1 }
+    -ex "Login incorrect" { }
+    timeout { exit 1 }
+}
+
+if {!$have_shell} {
+    expect {
+        -ex "login:" { send "$user\r" }
+        timeout { exit 1 }
+    }
+    expect {
+        -ex "Password:" { send "$userpw\r" }
+        timeout { exit 1 }
+    }
+    expect {
+        -ex "$ " { set have_shell 1 }
+        timeout { exit 1 }
+    }
+}
+
+# Rename the prompt so later matches cannot fire on a partial line of output.
+send "PS1='CONF# '\r"
+expect {
+    -ex "CONF# " { }
+    timeout { exit 1 }
+}
+
+send "ftp -Vo /tmp/configure.sh http://10.0.2.2:$port/configure.sh\r"
+expect {
+    -ex "CONF# " { }
+    timeout { exit 1 }
+}
+
+# Forward the settings the guest cannot read from this host's environment.
+# The assignments go through env(1) *after* doas, because doas builds a new
+# environment by default (only PATH, HOME, USER, TERM, ... survive) and would
+# strip a plain "VAR=value doas ..." prefix.
+set envs "env MIRROR='$mirror' WAAGENT_TAG='$tag' BUILD_USER='$user'"
+
+if {$as_root} {
+    send "$envs sh /tmp/configure.sh; echo CONFIGURE_EXIT=\$?\r"
+} else {
+    # One doas invocation for the whole script keeps the password to one prompt;
+    # doas persists it for the rest of the script's own commands.
+    send "doas $envs sh /tmp/configure.sh; echo CONFIGURE_EXIT=\$?\r"
+    # doas asks for the password on first use; a nopass rule asks nothing, so do
+    # not sit on the full timeout waiting for a prompt that never comes.
+    set timeout 30
+    expect {
+        -re {[Pp]assword.*:} { send "$userpw\r" }
+        timeout { }
+    }
+    set timeout 1800
+}
+
+# configure.sh ends with CONFIGURE_OK and exits 0; anything else is a failure.
+# The exit status is echoed first, so a broken run fails in seconds instead of
+# sitting on the 30 minute timeout.
+expect {
+    -re {CONFIGURE_EXIT=([0-9]+)} {
+        if {$expect_out(1,string) != 0} {
+            puts "configure.sh exited $expect_out(1,string)"
+            exit 1
+        }
+    }
+    -ex "CONFIGURE_OK" { }
+    timeout { exit 1 }
+}
+
+expect {
+    eof { }
+    timeout { exit 1 }
+}
+exit 0

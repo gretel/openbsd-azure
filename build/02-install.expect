@@ -1,0 +1,238 @@
+#!/usr/bin/expect -f
+#
+# Unattended OpenBSD installation into a raw disk image.
+#
+# Drives the ramdisk installer over the emulated serial console.  The installer
+# media is a copy of install80.iso whose /etc/boot.conf was extended with the
+# two serial-console lines Azure needs (see build/01-mkiso.sh); without them the
+# installer would talk to the (absent) VGA console.
+#
+# Required environment:
+#   DISK        raw disk image to install onto (created by build/00-fetch.sh)
+#   ISO         serial-console install ISO (created by build/01-mkiso.sh)
+#   ROOTPW      temporary root password (locked again before upload)
+#   BUILDPW     temporary password for the build account
+#   INSTALL_LOG log file for the whole serial session
+#
+# Optional environment:
+#   GUEST_HOST  guest hostname, default openbsd80
+#   BUILD_USER  build account name, default azurebuild ("build" is reserved)
+#   SMP         vCPUs, default 4
+#   MEM         RAM in MB, default 2048
+#
+set timeout 900
+set disk    $env(DISK)
+set iso     $env(ISO)
+set rootpw  $env(ROOTPW)
+set userpw  $env(BUILDPW)
+set guest   [expr {[info exists env(GUEST_HOST)] ? $env(GUEST_HOST) : "openbsd80"}]
+set user    [expr {[info exists env(BUILD_USER)] ? $env(BUILD_USER) : "azurebuild"}]
+set smp     [expr {[info exists env(SMP)] ? $env(SMP) : "4"}]
+set mem     [expr {[info exists env(MEM)] ? $env(MEM) : "2048"}]
+set sets    [expr {[info exists env(SETS)] ? $env(SETS) : "-game* -x*"}]
+
+log_user 1
+log_file -a $env(INSTALL_LOG)
+
+# Log the installer output, but drop the boot loader twirl so the log stays
+# readable (the ramdisk loader animates every 512 kB it reads).
+proc slurp {} {
+    # no-op: log_file already records everything
+}
+
+spawn qemu-system-x86_64 \
+    -name openbsd-imgbuild \
+    -machine q35 \
+    -accel tcg,thread=multi \
+    -cpu max \
+    -smp $smp \
+    -m $mem \
+    -display none \
+    -monitor none \
+    -serial stdio \
+    -drive file=$disk,if=virtio,format=raw,cache=writeback \
+    -drive file=$iso,media=cdrom,readonly=on \
+    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 \
+    -device virtio-net-pci,netdev=n0 \
+    -rtc base=utc \
+    -boot order=d \
+    -no-reboot
+
+expect {
+    -ex "(I)nstall, (U)pgrade, (A)utoinstall or (S)hell?" { send "i\r" }
+    timeout { exit 1 }
+}
+
+# Serial console: the installer asks for a terminal type instead of a keyboard
+# layout.  vt220 is what the ramdisk defaults to.
+expect {
+    -ex "Terminal type?" { send "vt220\r" }
+    timeout { exit 1 }
+}
+
+expect {
+    -ex "System hostname?" { send "$guest\r" }
+    timeout { exit 1 }
+}
+
+expect {
+    -ex "Network interface to configure?" { send "vio0\r" }
+    timeout { exit 1 }
+}
+
+expect {
+    -ex "IPv4 address for vio0?" { send "autoconf\r" }
+    timeout { exit 1 }
+}
+
+expect {
+    -ex "IPv6 address for vio0?" { send "none\r" }
+    timeout { exit 1 }
+}
+
+# "Password for root account? (will not echo)" then "(again)".  The set of
+# questions() prompts following this is not fixed: the X questions depend on
+# whether the emulated VGA needs an aperture, so each is matched in turn.
+# configure_ifs() loops until 'done', so after vio0 is configured the interface
+# question is asked once more.  DHCP usually also answers the DNS questions by
+# itself; keep matching until the root password prompt shows up.
+set got_root_pw 0
+while {!$got_root_pw} {
+    expect {
+        -re {Network interface to configure\?} { send "\r" }
+        -ex "DNS domain name?"  { send "\r" }
+        -ex "DNS nameservers?"  { send "\r" }
+        -ex "Password for root account? (will not echo)" {
+            send "$rootpw\r"
+            set got_root_pw 1
+        }
+        timeout { exit 1 }
+    }
+}
+expect {
+    -ex "Password for root account? (again)" { send "$rootpw\r" }
+    timeout { exit 1 }
+}
+
+expect {
+    -ex "Start sshd(8) by default?" { send "yes\r" }
+    timeout { exit 1 }
+}
+
+expect {
+    -re {Do you expect to run the X Window System\?} { send "n\r" }
+    -ex "Change the default console to com0?" { send "yes\r" }
+    timeout { exit 1 }
+}
+
+expect {
+    -ex "Change the default console to com0?" { send "yes\r" }
+    -ex "Setup a user?" { send "$user\r" }
+    timeout { exit 1 }
+}
+
+expect {
+    -ex "should com0 use?" { send "115200\r" }
+    -ex "Setup a user?" { send "$user\r" }
+    timeout { exit 1 }
+}
+
+expect {
+    -ex "Setup a user?" { send "$user\r" }
+    timeout { exit 1 }
+}
+
+expect {
+    -re {Full name for user} { send "$user\r" }
+    timeout { exit 1 }
+}
+
+expect {
+    -ex "Password for user $user? (will not echo)" { send "$userpw\r" }
+    timeout { exit 1 }
+}
+expect {
+    -ex "Password for user $user? (again)" { send "$userpw\r" }
+    timeout { exit 1 }
+}
+
+expect {
+    -ex "Allow root ssh login?" { send "no\r" }
+    timeout { exit 1 }
+}
+
+expect {
+    -ex "What timezone are you in?" { send "UTC\r" }
+    timeout { exit 1 }
+}
+
+expect {
+    -ex "Which disk is the root disk?" { send "sd0\r" }
+    timeout { exit 1 }
+}
+
+
+# Root disk question order shifts between releases (8.0 asks about softraid
+# encryption first), so absorb the disk questions in whatever order they come.
+set got_sets 0
+while {!$got_sets} {
+    expect {
+        -ex "Encrypt the root disk"  { send "\r" }
+        -re {\(W\)hole disk}         { send "whole\r" }
+        -re {\(A\)uto layout}        { send "a\r" }
+        -ex "Location of sets?"     { send "cd0\r"; set got_sets 1 }
+        timeout { exit 1 }
+    }
+}
+
+# CD installs ask for the directory the sets live in before offering the set
+# list; the default (8.0/amd64) is what the official media uses.
+expect {
+    -ex "Pathname to the sets?" { send "\r" }
+    timeout { exit 1 }
+}
+
+# Deselect the X sets and the games; an Azure guest needs neither.
+foreach pattern [split $sets " "] {
+    expect {
+        -ex "Set name(s)?" { send -- "$pattern\r" }
+        timeout { exit 1 }
+    }
+}
+
+expect {
+    -ex "Set name(s)?" { send "done\r" }
+    timeout { exit 1 }
+}
+
+# After the sets are extracted the installer loops back to the set location
+# question one last time (defaulting to 'done'), so absorb the whole tail in one
+# order-tolerant loop instead of assuming a fixed sequence.
+set installed 0
+while {!$installed} {
+    expect {
+        -ex "Location of sets?"              { send "\r" }
+        -ex "Continue without verification?" { send "y\r" }
+        -ex "CONGRATULATIONS"                { set installed 1 }
+        timeout { exit 1 }
+    }
+}
+
+# Halt so the raw image can be inspected and converted on the host.  amd64 halt
+# does not power the machine off; it waits for a key and then resets, and QEMU
+# exits on that reset because of -no-reboot.
+expect {
+    -ex "Exit to (S)hell, (H)alt or (R)eboot?" { send "h\r" }
+    timeout { exit 1 }
+}
+
+expect {
+    -ex "Please press any key to reboot" { send "\r" }
+    timeout { exit 1 }
+}
+
+expect {
+    eof { }
+    timeout { exit 1 }
+}
+exit 0

@@ -1,0 +1,20 @@
+# Build artifacts
+work/
+dl/
+
+# OpenTofu state and providers (the lock file is kept on purpose)
+tofu/.terraform/
+tofu/*.tfstate
+tofu/*.tfstate.*
+tofu/crash.log
+
+# Credentials for the throw-away build VM (root/build passwords)
+work/.creds
+
+# scratch
+tmp/
+tmp-*
+.cache/
+
+# macOS
+.DS_Store
